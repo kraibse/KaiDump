@@ -406,6 +406,10 @@ static bool nup_program_selector_visible(void) {
     return g.output_format == OUTPUT_NUP && g.nup_programs.count > 1;
 }
 
+static bool split_toggle_visible(void) {
+    return g.output_format == OUTPUT_NUP && !nup_program_selector_visible();
+}
+
 static int current_nup_program_slot(void) {
     if (g.count <= 0) return -1;
     return resolve_nup_program_slot(
@@ -416,6 +420,7 @@ static int current_nup_program_slot(void) {
 static void draw_output(void) {
     Application *app = &g.applications[g.selected];
     const bool show_program = nup_program_selector_visible();
+    const bool show_split = split_toggle_visible();
     const char *destination = g.usb_enabled ? "USB" : g.ftp_enabled ? "FTP" : "SD card";
     const char *destination_description;
     if (g.usb_enabled) {
@@ -472,8 +477,15 @@ static void draw_output(void) {
                      "NUP packs one program; choose which edition to export.");
         draw_option_row(470, "Program", program_label, program_description,
                         g.output_cursor == 2, 0, 0);
+    } else if (show_split) {
+        draw_option_row(470, "Split large files",
+                        g.no_split_large_files ? "Off" : "On",
+                        g.no_split_large_files
+                            ? "A file over 4 GiB fails on a FAT32 card, as before."
+                            : "A file over 4 GiB is written as <name>.00, .01, ...",
+                        g.output_cursor == 2, 0, 0);
     }
-    const int hint_y = show_program ? 574 : 482;
+    const int hint_y = (show_program || show_split) ? 574 : 482;
     if (g.output_format == OUTPUT_NUP && (g.ftp_enabled || g.usb_enabled))
         uiDrawText(278, hint_y, 15, COLOR_MUTED,
                    "Virtual output requires one hashing pass before transfer begins.");
@@ -908,7 +920,8 @@ bool handle_input(u64 down, PadState *pad) {
             return true;
         }
     } else if (g.screen == SCREEN_OUTPUT) {
-        const s32 max_cursor = nup_program_selector_visible() ? 2 : 1;
+        const s32 max_cursor =
+            (nup_program_selector_visible() || split_toggle_visible()) ? 2 : 1;
         if (g.output_cursor > max_cursor) g.output_cursor = max_cursor;
         if (down & HidNpadButton_B) {
             g.screen = SCREEN_DETAILS;
@@ -931,7 +944,8 @@ bool handle_input(u64 down, PadState *pad) {
                                       OUTPUT_FORMAT_COUNT;
                 else
                     g.output_format = (g.output_format + 1) % OUTPUT_FORMAT_COUNT;
-                if (!nup_program_selector_visible() && g.output_cursor > 1)
+                if (!nup_program_selector_visible() && !split_toggle_visible() &&
+                    g.output_cursor > 1)
                     g.output_cursor = 1;
             } else if (g.output_cursor == 1) {
                 if (!g.ftp_enabled && !g.usb_enabled) {
@@ -952,6 +966,8 @@ bool handle_input(u64 down, PadState *pad) {
                 else
                     slot = (slot + 1) % g.nup_programs.count;
                 g.nup_program_index = g.nup_programs.indices[slot];
+            } else if (g.output_cursor == 2 && split_toggle_visible()) {
+                g.no_split_large_files = !g.no_split_large_files;
             }
         } else return true;
     } else if (g.screen == SCREEN_CONFIRM) {

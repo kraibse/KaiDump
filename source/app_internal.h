@@ -39,6 +39,8 @@
 #define KAIDUMP_ERROR_CANCELED 200
 #define KAIDUMP_ERROR_FAT32_FILE_LIMIT 202
 #define KAIDUMP_MIN_HEN_PROTOCOL 7
+/* Slightly below 4 GiB (0x100000000) to avoid FAT32 overhead edge cases. */
+#define SPLIT_PART_LIMIT ((uint64_t)0xFFF00000ULL)
 
 _Static_assert(sizeof(FsCodeInfo) == 0x1a4,
                "KaiDump requires current Switch 2 libounce fsp-ldr support");
@@ -154,6 +156,8 @@ typedef struct {
     /* Programs available on the selected game/base status (Switch 2 Editions). */
     GameProgramList nup_programs;
     u8 nup_program_index;
+    /* NUP archive: split output over FAT32 4 GiB limit into .00, .01, ... */
+    bool no_split_large_files;
 } AppState;
 
 extern AppState g;
