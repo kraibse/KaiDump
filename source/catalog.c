@@ -36,6 +36,36 @@ void copy_display_text(char *out, size_t out_size, const char *input) {
     out[at] = 0;
 }
 
+static const char *ascii_fallback_for_codepoint(u32 cp) {
+    switch (cp) {
+        case 0x00C0: case 0x00C1: case 0x00C2: case 0x00C3: case 0x00C4: case 0x00C5:
+        case 0x00E0: case 0x00E1: case 0x00E2: case 0x00E3: case 0x00E4: case 0x00E5:
+            return "a";
+        case 0x00C7: case 0x00E7:
+            return "c";
+        case 0x00C8: case 0x00C9: case 0x00CA: case 0x00CB:
+        case 0x00E8: case 0x00E9: case 0x00EA: case 0x00EB:
+            return "e";
+        case 0x00CC: case 0x00CD: case 0x00CE: case 0x00CF:
+        case 0x00EC: case 0x00ED: case 0x00EE: case 0x00EF:
+            return "i";
+        case 0x00D1: case 0x00F1:
+            return "n";
+        case 0x00D2: case 0x00D3: case 0x00D4: case 0x00D5: case 0x00D6: case 0x00D8:
+        case 0x00F2: case 0x00F3: case 0x00F4: case 0x00F5: case 0x00F6: case 0x00F8:
+            return "o";
+        case 0x00D9: case 0x00DA: case 0x00DB: case 0x00DC:
+        case 0x00F9: case 0x00FA: case 0x00FB: case 0x00FC:
+            return "u";
+        case 0x00DD: case 0x00FF:
+            return "y";
+        case 0x00DF:
+            return "ss";
+        default:
+            return NULL;
+    }
+}
+
 void build_output_name(const Application *app, const char *extension,
                               char *output, size_t output_size) {
     const char *input = app->title[0] ? app->title : "Title unavailable";
@@ -55,9 +85,11 @@ void build_output_name(const Application *app, const char *extension,
                 value = '_';
             safe_title[at++] = value;
         } else {
-            if (at + (size_t)consumed >= sizeof(safe_title)) break;
-            memcpy(safe_title + at, input, (size_t)consumed);
-            at += (size_t)consumed;
+            const char *mapped = ascii_fallback_for_codepoint(codepoint);
+            if (mapped) {
+                for (const char *p = mapped; *p && at + 1 < sizeof(safe_title); ++p)
+                    safe_title[at++] = *p;
+            }
         }
         input += consumed;
     }
