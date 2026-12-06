@@ -931,18 +931,202 @@ static Result build_tree(NupArchive *archive) {
     return 0;
 }
 
-static Result write_zeros(FILE *output, uint64_t count) {
+/* Split FAT32 output -------------------------------------------------------- */
+
+#define NUP_SPLIT_PART_MAX ((uint64_t)0xFFFF0000ULL)
+#define NUP_SPLIT_MAX_PARTS 64
+
+typedef struct {
+    char base_path[640];
+    bool split;
+    uint64_t part_size;
+    FILE *fps[NUP_SPLIT_MAX_PARTS];
+    bool created[NUP_SPLIT_MAX_PARTS];
+    void *buf;
+    size_t buf_size;
+    int part_index;
+    uint64_t part_pos;
+} NupSplitOut;
+
+static FILE *nup_split_ensure_part(NupSplitOut *out, int index, bool allow_create) {
+    if (index < 0 || index >= NUP_SPLIT_MAX_PARTS) return NULL;
+    if (out->fps[index]) return out->fps[index];
+
+    char path[700];
+    int n = out->split
+        ? snprintf(path, sizeof(path), "%s.%02d", out->base_path, index)
+        : snprintf(path, sizeof(path), "%s", out->base_path);
+    if (n < 0 || (size_t)n >= sizeof(path)) return NULL;
+
+    FILE *fp = NULL;
+    if (!out->created[index]) {
+        if (!allow_create) return NULL;
+        fp = fopen(path, "wb+");
+        if (!fp) return NULL;
+        out->created[index] = true;
+    } else {
+        fp = fopen(path, "rb+");
+        if (!fp) fp = fopen(path, "wb+");
+        if (!fp) return NULL;
+    }
+
+    if (out->buf && out->buf_size) {
+        setvbuf(fp, out->buf, _IOFBF, out->buf_size);
+    }
+    out->fps[index] = fp;
+    return fp;
+}
+
+static bool nup_split_open(NupSplitOut *out, const char *base_path, bool split) {
+    memset(out, 0, sizeof(*out));
+    int n = snprintf(out->base_path, sizeof(out->base_path), "%s", base_path);
+    if (n < 0 || (size_t)n >= sizeof(out->base_path)) return false;
+    out->split = split;
+    out->part_size = split ? NUP_SPLIT_PART_MAX : UINT64_MAX;
+    out->buf_size = 256 * 1024;
+    out->buf = malloc(out->buf_size);
+    if (!nup_split_ensure_part(out, 0, true)) {
+        free(out->buf);
+        out->buf = NULL;
+        return false;
+    }
+    out->part_index = 0;
+    out->part_pos = 0;
+    return true;
+}
+
+static Result nup_split_write(NupSplitOut *out, const void *data, size_t size) {
+    const uint8_t *src = (const uint8_t *)data;
+    size_t remaining = size;
+    while (remaining > 0) {
+        if (out->split && out->part_pos >= out->part_size) {
+            int next_part = out->part_index + 1;
+            if (!nup_split_ensure_part(out, next_part, true))
+                return io_error();
+            if (fseeko(out->fps[next_part], 0, SEEK_SET) != 0)
+                return io_error();
+            out->part_index = next_part;
+            out->part_pos = 0;
+        }
+        FILE *fp = nup_split_ensure_part(out, out->part_index, true);
+        if (!fp) return io_error();
+
+        size_t chunk = remaining;
+        if (out->split) {
+            uint64_t avail = out->part_size - out->part_pos;
+            if ((uint64_t)chunk > avail) chunk = (size_t)avail;
+        }
+        if (fwrite(src, 1, chunk, fp) != chunk) return io_error();
+        out->part_pos += chunk;
+        src += chunk;
+        remaining -= chunk;
+    }
+    return 0;
+}
+
+static Result nup_split_seek(NupSplitOut *out, uint64_t offset) {
+    if (!out->split) {
+        FILE *fp = nup_split_ensure_part(out, 0, false);
+        if (!fp) return io_error();
+        if (fseeko(fp, (off_t)offset, SEEK_SET) != 0) return io_error();
+        out->part_index = 0;
+        out->part_pos = offset;
+        return 0;
+    }
+    int target_part = (int)(offset / out->part_size);
+    uint64_t target_pos = offset % out->part_size;
+    FILE *fp = nup_split_ensure_part(out, target_part, false);
+    if (!fp) return io_error();
+    if (fseeko(fp, (off_t)target_pos, SEEK_SET) != 0) return io_error();
+    out->part_index = target_part;
+    out->part_pos = target_pos;
+    return 0;
+}
+
+static Result nup_split_close(NupSplitOut *out, Result current_result, bool keep_on_fail) {
+    Result res = current_result;
+    if (R_FAILED(res) && !keep_on_fail && out->part_index >= 0 &&
+        out->part_index < NUP_SPLIT_MAX_PARTS && out->fps[out->part_index]) {
+        FILE *cur = out->fps[out->part_index];
+        off_t partial_size = ftello(cur);
+        fflush(cur);
+        if (partial_size >= 0) ftruncate(fileno(cur), partial_size);
+    }
+    for (int i = 0; i < NUP_SPLIT_MAX_PARTS; ++i) {
+        if (out->fps[i]) {
+            if (fclose(out->fps[i]) != 0 && R_SUCCEEDED(res))
+                res = io_error();
+            out->fps[i] = NULL;
+        }
+    }
+    free(out->buf);
+    out->buf = NULL;
+    return res;
+}
+
+static Result write_zeros(NupSplitOut *output, uint64_t count) {
     static const uint8_t zeros[256] = {0};
     while (count) {
         size_t chunk = count > sizeof(zeros) ? sizeof(zeros) : (size_t)count;
-        if (fwrite(zeros, 1, chunk, output) != chunk) return io_error();
+        Result zr = nup_split_write(output, zeros, chunk);
+        if (R_FAILED(zr)) return zr;
         count -= chunk;
     }
     return 0;
 }
 
+typedef void (*NupDetailCallback)(void *user, const char *detail);
+
+static NupDetailCallback g_nup_detail_cb = NULL;
+static void *g_nup_detail_user = NULL;
+static uint64_t g_nup_detail_total = 0;
+
+static void nup_format_size(uint64_t bytes, char *out, size_t cap) {
+    if (bytes >= (1ULL << 30))
+        snprintf(out, cap, "%.2fG", (double)bytes / (double)(1ULL << 30));
+    else if (bytes >= (1ULL << 20))
+        snprintf(out, cap, "%.1fM", (double)bytes / (double)(1ULL << 20));
+    else if (bytes >= (1ULL << 10))
+        snprintf(out, cap, "%.0fK", (double)bytes / (double)(1ULL << 10));
+    else
+        snprintf(out, cap, "%lluB", (unsigned long long)bytes);
+}
+
+static void nup_push_detail_text(void *user, const char *detail) {
+    if (!user || !detail) return;
+    /* NupUiContext hat detail als zweites char-Array nach message */
+    typedef struct {
+        PadState *pad;
+        const char *message;
+        char detail[192];
+    } NupUiContextMirror;
+    NupUiContextMirror *ctx = (NupUiContextMirror *)user;
+    snprintf(ctx->detail, sizeof(ctx->detail), "%s", detail);
+}
+
+static void nup_emit_file_detail(const PlanFile *file, const NupSplitOut *output,
+                                 uint64_t written_so_far) {
+    if (!g_nup_detail_user || !file) return;
+    g_nup_detail_cb = nup_push_detail_text;
+    char fsz[24], wsz[24], tsz[24], line[192];
+    nup_format_size(file->size, fsz, sizeof(fsz));
+    nup_format_size(written_so_far, wsz, sizeof(wsz));
+    nup_format_size(g_nup_detail_total, tsz, sizeof(tsz));
+    const char *fname = (file->name && file->name[0]) ? file->name : (file->path ? file->path : "file");
+    if (output && output->split) {
+        char psz[24];
+        nup_format_size(output->part_pos, psz, sizeof(psz));
+        snprintf(line, sizeof(line), ".%02d (%s) | %s/%s | %s (%s)",
+                 output->part_index, psz, wsz, tsz, fname, fsz);
+    } else {
+        snprintf(line, sizeof(line), "%s/%s | %s (%s)",
+                 wsz, tsz, fname, fsz);
+    }
+    g_nup_detail_cb(g_nup_detail_user, line);
+}
+
 static Result read_and_hash_file(PlanFile *file, const NupMount *view,
-                                 FILE *output, void *buffer,
+                                 NupSplitOut *output, void *buffer,
                                  size_t buffer_size,
                                  NupCancelCallback cancelled, void *user,
                                  uint64_t *byte_count) {
@@ -973,13 +1157,14 @@ static Result read_and_hash_file(PlanFile *file, const NupMount *view,
             if (R_SUCCEEDED(read_result)) got = wanted;
         }
         if (R_FAILED(read_result) || got != wanted ||
-            (output && fwrite(buffer, 1, got, output) != got)) {
+            (output && R_FAILED(nup_split_write(output, buffer, got)))) {
             result = R_FAILED(read_result) ? read_result : io_error();
             break;
         }
         sha256ContextUpdate(&hash, buffer, got);
         remaining -= got;
         if (byte_count) *byte_count += got;
+        nup_emit_file_detail(file, output, byte_count ? *byte_count : 0);
         if (cancelled && cancelled(user)) {
             result = NUP_CANCELED;
             break;
@@ -990,7 +1175,7 @@ static Result read_and_hash_file(PlanFile *file, const NupMount *view,
     return result;
 }
 
-static Result process_files(Plan *plan, FILE *output,
+static Result process_files(Plan *plan, NupSplitOut *output,
                             NupMountCallback mount,
                             NupUnmountCallback unmount, void *mount_user,
                             void *buffer, size_t buffer_size,
@@ -1013,10 +1198,12 @@ static Result process_files(Plan *plan, FILE *output,
                 result = write_zeros(output, file->extent_offset - position);
                 position = file->extent_offset;
             }
-            if (R_SUCCEEDED(result))
+            if (R_SUCCEEDED(result)) {
+                nup_emit_file_detail(file, output, byte_count ? *byte_count : 0);
                 result = read_and_hash_file(file, &view, output,
                                             buffer, buffer_size,
                                             cancelled, cancel_user, byte_count);
+            }
             if (R_SUCCEEDED(result)) {
                 position += file->size;
                 if (file_count) ++*file_count;
@@ -1161,54 +1348,47 @@ Result nupCreateDirect(const char *output_path, const NupInput *inputs,
     if (packed_files) *packed_files = 0;
 
     Plan plan = {0};
+    g_nup_detail_total = 0;
     Result result = scan_sources(&plan, inputs, input_count, mount, unmount,
                                  mount_user, cancelled, cancel_user);
-    if (R_SUCCEEDED(result) && total_bytes)
-        *total_bytes = plan_content_size(&plan);
-    FILE *output = NULL;
-    void *output_buffer = NULL;
     if (R_SUCCEEDED(result)) {
-        output = fopen(output_path, "wb+");
-        if (!output) result = io_error();
+        g_nup_detail_total = plan_content_size(&plan);
+        if (total_bytes) *total_bytes = g_nup_detail_total;
     }
-    if (output) {
-        output_buffer = malloc(1024 * 1024);
-        if (output_buffer &&
-            setvbuf(output, output_buffer, _IOFBF, 1024 * 1024) != 0) {
-            free(output_buffer);
-            output_buffer = NULL;
-        }
+    NupSplitOut output = {0};
+    bool split_enabled = (plan.file_size > NUP_SPLIT_PART_MAX);
+    bool output_opened = false;
+    if (R_SUCCEEDED(result)) {
+        output_opened = nup_split_open(&output, output_path, split_enabled);
+        if (!output_opened) result = io_error();
     }
-    if (R_SUCCEEDED(result) &&
-        ftruncate(fileno(output), (off_t)plan.file_size) != 0)
+    if (R_SUCCEEDED(result) && !split_enabled &&
+        ftruncate(fileno(output.fps[0]), (off_t)plan.file_size) != 0)
         result = io_error();
-    if (R_SUCCEEDED(result)) result = write_zeros(output, plan.blob_offset);
+    if (R_SUCCEEDED(result)) result = write_zeros(&output, plan.blob_offset);
     if (R_SUCCEEDED(result))
-        result = process_files(&plan, output, mount, unmount, mount_user,
+        g_nup_detail_user = cancel_user;
+        result = process_files(&plan, &output, mount, unmount, mount_user,
                                copy_buffer, buffer_size, cancelled, cancel_user,
                                written_bytes, packed_files);
+        g_nup_detail_cb = NULL;
+        g_nup_detail_user = NULL;
     for (size_t i = 0; R_SUCCEEDED(result) && i < plan.package_count; ++i) {
         const PlanPackage *package = &plan.packages[i];
         if (!package->meta_size) continue;
-        if (fseeko(output, (off_t)package->meta_offset, SEEK_SET) != 0 ||
-            fwrite(package->meta, 1, package->meta_size, output) !=
-                package->meta_size)
+        if (R_FAILED(nup_split_seek(&output, package->meta_offset)) ||
+            R_FAILED(nup_split_write(&output, package->meta, package->meta_size)))
             result = io_error();
     }
     uint8_t *prefix = NULL;
     if (R_SUCCEEDED(result)) result = build_prefix(&plan, &prefix);
     if (R_SUCCEEDED(result) &&
-        (fseeko(output, 0, SEEK_SET) != 0 ||
-         fwrite(prefix, 1, (size_t)plan.blob_offset, output) != plan.blob_offset))
+        (R_FAILED(nup_split_seek(&output, 0)) ||
+         R_FAILED(nup_split_write(&output, prefix, (size_t)plan.blob_offset))))
         result = io_error();
     free(prefix);
-    if (output && R_FAILED(result)) {
-        off_t partial_size = ftello(output);
-        fflush(output);
-        if (partial_size >= 0) ftruncate(fileno(output), partial_size);
-    }
-    if (output && fclose(output) != 0 && R_SUCCEEDED(result)) result = io_error();
-    free(output_buffer);
+    if (output_opened)
+        result = nup_split_close(&output, result, split_enabled);
     free_plan(&plan);
     return result;
 }

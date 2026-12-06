@@ -414,7 +414,9 @@ static Result mount_nup_source(const NupInput *input, NupMount *mount,
 typedef struct {
     PadState *pad;
     const char *message;
+    char detail[192];
 } NupUiContext;
+
 
 /* Set when an FTP server itself fails (start-up or socket error), as
    opposed to the dump being prepared. */
@@ -424,7 +426,10 @@ static bool g_ftp_server_failed;
 
 static bool nup_cancelled(void *user) {
     NupUiContext *context = user;
-    progress_tick(g.progress_total_bytes ? context->message : NULL);
+    const char *detail = (context && context->detail[0])
+        ? context->detail
+        : (g.progress_total_bytes ? context->message : NULL);
+    progress_tick(detail);
     return dump_cancelled(context->pad);
 }
 
